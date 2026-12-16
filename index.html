@@ -185,7 +185,7 @@
               <button id="switch-camera-btn" type="button" class="px-2.5 py-1 rounded-lg bg-blue-950/80 hover:bg-blue-900/80 text-blue-200 border border-blue-500/40 transition cursor-pointer" title="Passa tra fotocamera posteriore (telefono) e anteriore (selfie)">
                 Cambia cam
               </button>
-              <button id="mirror-btn" type="button" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition cursor-pointer" title="Specchia orizzontalmente video e ">
+              <button id="mirror-btn" type="button" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition cursor-pointer" title="Specchia orizzontalmente video e canvas">
                 Specchia: OFF
               </button>
             </div>
@@ -795,7 +795,7 @@
 
       const normX = (event.clientX - rect.left) / rect.width;
       const normY = (event.clientY - rect.top) / rect.height;
-      const cx = (isMirrored ? 1 - normX : normX) * els.canvas.width;
+      const cx = normX * els.canvas.width;
       const cy = normY * els.canvas.height;
 
       if (virtualKeyboard.keyHitboxes.length === 0) {
@@ -841,1004 +841,717 @@
     let inferenceSamples = 0;
     let lastAvgInferenceMs = 0;
 
-    /**
-     * Aggiunge una riga di log diagnostico con timestamp breve.
-     */
+    // Stato rettangolo interattivo con pinch, zoom a due mani e primo rosso ignorato
+    const PINCH_THRESHOLD = 0.055;
+    const pinchRect = {
+      x: 0.36,
+      y: 0.22,
+      w: 0.28,
+      h: 0.24,
+      isGrabbed: false,
+      isHovering: false,
+      isClicked: false,
+      ignoredFirstRed: false,
+      grabOffsetX: 0,
+      grabOffsetY: 0,
+      prevTwoHandDist: null,
+      prevIndexY: null,
+      lastClickAt: 0,
+    };
+
     function appendLog(message, level = "info") {
-      try {
-        const now = new Date();
-        const time = now.toTimeString().split(" ")[0];
-        const line = document.createElement("div");
-        const colorClass =
-          level === "error"
-            ? "text-rose-400"
-            : level === "warn"
-            ? "text-amber-300"
-            : level === "success"
-            ? "text-emerald-400"
-            : "text-slate-400";
-        line.className = colorClass;
-        line.textContent = `[${time}] ${message}`;
-        els.diagnosticLog.appendChild(line);
-        els.diagnosticLog.scrollTop = els.diagnosticLog.scrollHeight;
-      } catch (_) {
-        // Ignora eventuali errori di DOM durante lo smontaggio
-      }
+      if (!els.diagnosticLog) return;
+      const line = document.createElement("div");
+      const now = new Date().toLocaleTimeString("it-IT", { hour12: false });
+      line.textContent = `[${now}] ${message}`;
+      if (level === "error") line.className = "text-rose-400";
+      else if (level === "warn") line.className = "text-amber-300";
+      els.diagnosticLog.appendChild(line);
+      els.diagnosticLog.scrollTop = els.diagnosticLog.scrollHeight;
     }
 
-    /**
-     * Aggiorna il banner di stato principale con varianti visive (info, loading, success, warn, error).
-     */
-    function setStatus(title, message, tone = "info", showSpinner = false) {
-      els.statusTitle.textContent = title;
-      els.statusMessage.textContent = message;
+    function setStatus(title, message, type = "info") {
+      if (els.statusTitle) els.statusTitle.textContent = title;
+      if (els.statusMessage) els.statusMessage.textContent = message;
+      if (!els.statusBanner) return;
 
-      els.statusSpinner.classList.toggle("hidden", !showSpinner);
-      els.statusInfoIcon.classList.toggle("hidden", showSpinner);
+      els.statusBanner.classList.remove("border-slate-800", "border-emerald-500/40", "border-amber-500/40", "border-rose-500/40");
+      els.statusSpinner?.classList.add("hidden");
+      els.statusInfoIcon?.classList.remove("hidden");
 
-      // Reset classi base del banner e dell'icona
-      els.statusBanner.className =
-        "rounded-2xl border p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3 transition-colors";
-      els.statusIconWrap.className =
-        "w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 mt-0.5 sm:mt-0";
-
-      if (tone === "error") {
-        els.statusBanner.classList.add("border-rose-500/40", "bg-rose-950/30");
-        els.statusIconWrap.classList.add("bg-rose-500/20", "border-rose-500/40", "text-rose-300");
-      } else if (tone === "warn") {
-        els.statusBanner.classList.add("border-amber-500/40", "bg-amber-950/25");
-        els.statusIconWrap.classList.add("bg-amber-500/20", "border-amber-500/40", "text-amber-300");
-      } else if (tone === "success") {
-        els.statusBanner.classList.add("border-emerald-500/35", "bg-emerald-950/20");
-        els.statusIconWrap.classList.add("bg-emerald-500/20", "border-emerald-500/35", "text-emerald-300");
+      if (type === "loading") {
+        els.statusBanner.classList.add("border-blue-500/40");
+        els.statusSpinner?.classList.remove("hidden");
+        els.statusInfoIcon?.classList.add("hidden");
+      } else if (type === "success") {
+        els.statusBanner.classList.add("border-emerald-500/40");
+      } else if (type === "warn") {
+        els.statusBanner.classList.add("border-amber-500/40");
+      } else if (type === "error") {
+        els.statusBanner.classList.add("border-rose-500/40");
       } else {
-        els.statusBanner.classList.add("border-slate-800", "bg-slate-900/90");
-        els.statusIconWrap.classList.add("bg-blue-500/15", "border-blue-500/30", "text-blue-400");
+        els.statusBanner.classList.add("border-slate-800");
       }
     }
 
-    /**
-     * Verifica la presenza del contesto sicuro (HTTPS o localhost) e la disponibilità delle API media.
-     */
     function checkSecureContextAndCapabilities() {
-      const isSecure = Boolean(window.isSecureContext);
-      const hasMediaDevices = Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function");
-      const protocol = window.location.protocol || "unknown";
-      const host = window.location.host || "locale";
+      const origin = window.location.origin || "origine sconosciuta";
+      if (els.originReadout) els.originReadout.textContent = origin;
 
-      els.originReadout.textContent = `${protocol}//${host}`;
-      els.diagSecureContext.textContent = isSecure ? `SÌ (${protocol.replace(":", "").toUpperCase()})` : `NO (${protocol})`;
-      els.diagSecureContext.className = isSecure
-        ? "text-sm font-mono font-semibold mt-1.5 text-emerald-400"
-        : "text-sm font-mono font-semibold mt-1.5 text-amber-300";
+      const isLocalhost = ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
+      const isSecure = Boolean(window.isSecureContext || isLocalhost);
 
-      if (isSecure) {
-        els.securityBadge.className =
-          "inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-medium border bg-emerald-950/40 border-emerald-500/35 text-emerald-200 self-start sm:self-auto";
-        els.securityDot.className = "w-2 h-2 rounded-full bg-emerald-400";
-        els.securityText.textContent = `Contesto Sicuro (${protocol.replace(":", "").toUpperCase()})`;
-        els.httpsFallbackBox.classList.add("hidden");
-      } else {
-        els.securityBadge.className =
-          "inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-medium border bg-amber-950/50 border-amber-500/40 text-amber-200 self-start sm:self-auto";
-        els.securityDot.className = "w-2 h-2 rounded-full bg-amber-400";
-        els.securityText.textContent = `Contesto Non Sicuro (${protocol})`;
-        els.httpsFallbackBox.classList.remove("hidden");
+      if (els.securityDot && els.securityText) {
+        if (isSecure) {
+          els.securityDot.className = "w-2 h-2 rounded-full bg-emerald-400";
+          els.securityText.textContent = "Contesto sicuro (HTTPS / Localhost)";
+        } else {
+          els.securityDot.className = "w-2 h-2 rounded-full bg-amber-400";
+          els.securityText.textContent = "Contesto non sicuro (HTTP)";
+        }
       }
 
-      if (!hasMediaDevices) {
-        appendLog("API navigator.mediaDevices.getUserMedia non disponibile in questo browser.", "error");
-        setStatus(
-          "Fotocamera non supportata",
-          "Questo browser o ambiente non espone navigator.mediaDevices.getUserMedia. Prova un browser aggiornato su HTTPS o localhost.",
-          "error"
-        );
-        els.startBtn.disabled = true;
-        return { isSecure, hasMediaDevices };
+      if (els.diagSecureContext) {
+        els.diagSecureContext.textContent = isSecure ? "Sì (OK)" : "No (Bloccabile)";
+        els.diagSecureContext.className = `text-sm font-mono font-semibold mt-1.5 ${isSecure ? "text-emerald-300" : "text-amber-300"}`;
       }
 
       if (!isSecure) {
-        appendLog(`Contesto non sicuro rilevato (${protocol}//${host}). L'accesso alla webcam potrebbe essere bloccato.`, "warn");
-        setStatus(
-          "Attenzione: contesto non sicuro (HTTPS richiesto)",
-          "La pagina non è su HTTPS o localhost. Alcuni browser bloccheranno l'accesso alla fotocamera finché non usi HTTPS o localhost.",
-          "warn"
-        );
+        els.httpsFallbackBox?.classList.remove("hidden");
       } else {
-        appendLog(`Contesto sicuro verificato (${protocol}//${host}).`, "success");
-        setStatus(
-          "Pronto all'avvio",
-          "Premi 'Avvia fotocamera' per inizializzare MediaPipe HandLandmarker e avviare lo streaming video.",
-          "info"
-        );
+        els.httpsFallbackBox?.classList.add("hidden");
       }
-
-      return { isSecure, hasMediaDevices };
+      return isSecure;
     }
 
-    /**
-     * Legge i valori attuali degli slider.
-     */
     function getCurrentOptions() {
       return {
-        numHands: parseInt(els.numHandsInput.value, 10),
-        minHandDetectionConfidence: parseFloat(els.detConfInput.value),
-        minHandPresenceConfidence: parseFloat(els.presConfInput.value),
-        minTrackingConfidence: parseFloat(els.trackConfInput.value),
+        numHands: Number(els.numHandsInput?.value ?? DEFAULT_OPTIONS.numHands),
+        minHandDetectionConfidence: Number(els.detConfInput?.value ?? DEFAULT_OPTIONS.minHandDetectionConfidence),
+        minHandPresenceConfidence: Number(els.presConfInput?.value ?? DEFAULT_OPTIONS.minHandPresenceConfidence),
+        minTrackingConfidence: Number(els.trackConfInput?.value ?? DEFAULT_OPTIONS.minTrackingConfidence),
       };
     }
 
-    /**
-     * Sincronizza le etichette numeriche degli slider e applica le opzioni al modello se già caricato.
-     */
-    async function syncAndApplyOptions() {
-      const opts = getCurrentOptions();
-      els.numHandsVal.textContent = String(opts.numHands);
-      els.detConfVal.textContent = opts.minHandDetectionConfidence.toFixed(2).replace(/\.?0+$/, "") || "0";
-      els.presConfVal.textContent = opts.minHandPresenceConfidence.toFixed(2).replace(/\.?0+$/, "") || "0";
-      els.trackConfVal.textContent = opts.minTrackingConfidence.toFixed(2).replace(/\.?0+$/, "") || "0";
+    async function ensureHandLandmarkerLoaded(runningMode = "VIDEO") {
+      if (handLandmarker && currentRunningMode === runningMode) {
+        return handLandmarker;
+      }
 
-      if (handLandmarker) {
-        try {
+      if (isInitializingModel) {
+        while (isInitializingModel) {
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        if (handLandmarker && currentRunningMode === runningMode) return handLandmarker;
+      }
+
+      isInitializingModel = true;
+      try {
+        setStatus("Caricamento modello MediaPipe...", "Download runtime WASM e modello HandLandmarker...", "loading");
+        if (els.modelStateBadge) els.modelStateBadge.textContent = "Modello: Caricamento...";
+
+        const vision = await FilesetResolver.forVisionTasks(WASM_ASSETS_URL);
+        const opts = getCurrentOptions();
+
+        if (handLandmarker) {
           await handLandmarker.setOptions({
+            runningMode,
             numHands: opts.numHands,
             minHandDetectionConfidence: opts.minHandDetectionConfidence,
             minHandPresenceConfidence: opts.minHandPresenceConfidence,
             minTrackingConfidence: opts.minTrackingConfidence,
           });
-          appendLog(
-            `Opzioni aggiornate: mani=${opts.numHands}, det=${opts.minHandDetectionConfidence}, pres=${opts.minHandPresenceConfidence}, track=${opts.minTrackingConfidence}`
-          );
-          if (activeStaticMode === "image" && els.staticImage.src) {
-            await runStaticImageDetection();
-          }
-        } catch (err) {
-          appendLog(`Errore aggiornamento opzioni modello: ${err?.message || err}`, "error");
-        }
-      }
-    }
-
-    /**
-     * Ripristina i valori predefiniti degli slider.
-     */
-    async function resetSlidersToDefault() {
-      els.numHandsInput.value = String(DEFAULT_OPTIONS.numHands);
-      els.detConfInput.value = String(DEFAULT_OPTIONS.minHandDetectionConfidence);
-      els.presConfInput.value = String(DEFAULT_OPTIONS.minHandPresenceConfidence);
-      els.trackConfInput.value = String(DEFAULT_OPTIONS.minTrackingConfidence);
-      await syncAndApplyOptions();
-    }
-
-    /**
-     * Inizializza FilesetResolver e HandLandmarker tramite CDN con gestione errori di rete/WASM.
-     */
-    async function ensureHandLandmarkerLoaded(targetMode = "VIDEO") {
-      if (handLandmarker) {
-        if (currentRunningMode !== targetMode) {
-          await handLandmarker.setOptions({ runningMode: targetMode });
-          currentRunningMode = targetMode;
-          appendLog(`Modalità runtime impostata su ${targetMode}.`);
-        }
-        return handLandmarker;
-      }
-      if (isInitializingModel) {
-        return null;
-      }
-
-      isInitializingModel = true;
-      els.modelStateBadge.textContent = "Modello: Caricamento...";
-      els.modelStateBadge.className =
-        "text-[11px] font-mono px-2.5 py-1 rounded-full bg-blue-500/15 text-blue-300 border border-blue-500/30";
-
-      setStatus(
-        "Caricamento runtime WASM e modello...",
-        "Scaricamento di @mediapipe/tasks-vision e del modello HandLandmarker dal CDN. La prima esecuzione può richiedere alcuni secondi.",
-        "info",
-        true
-      );
-      appendLog("Inizializzazione FilesetResolver e HandLandmarker da CDN...");
-
-      try {
-        const vision = await FilesetResolver.forVisionTasks(WASM_ASSETS_URL);
-        appendLog("Runtime WASM caricato correttamente.");
-
-        const opts = getCurrentOptions();
-        const created = await HandLandmarker.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath: MODEL_ASSET_URL,
-            delegate: "GPU",
-          },
-          runningMode: targetMode,
-          numHands: opts.numHands,
-          minHandDetectionConfidence: opts.minHandDetectionConfidence,
-          minHandPresenceConfidence: opts.minHandPresenceConfidence,
-          minTrackingConfidence: opts.minTrackingConfidence,
-        });
-
-        handLandmarker = created;
-        currentRunningMode = targetMode;
-        if (ctx) {
-          drawingUtils = new DrawingUtils(ctx);
+        } else {
+          handLandmarker = await HandLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath: MODEL_ASSET_URL,
+              delegate: "GPU",
+            },
+            runningMode,
+            numHands: opts.numHands,
+            minHandDetectionConfidence: opts.minHandDetectionConfidence,
+            minHandPresenceConfidence: opts.minHandPresenceConfidence,
+            minTrackingConfidence: opts.minTrackingConfidence,
+          });
         }
 
-        els.modelStateBadge.textContent = "Modello: Pronto";
-        els.modelStateBadge.className =
-          "text-[11px] font-mono px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/35";
-        appendLog("Modello HandLandmarker inizializzato con successo.", "success");
+        currentRunningMode = runningMode;
+        if (els.modelStateBadge) els.modelStateBadge.textContent = `Modello: Pronto (${runningMode})`;
+        setStatus("Modello pronto", "HandLandmarker inizializzato correttamente.", "success");
+        appendLog(`Modello HandLandmarker pronto in modalità ${runningMode}.`);
         return handLandmarker;
       } catch (err) {
-        els.modelStateBadge.textContent = "Modello: Errore";
-        els.modelStateBadge.className =
-          "text-[11px] font-mono px-2.5 py-1 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/35";
-        appendLog(`Errore caricamento modello/CDN: ${err?.name || "Error"} - ${err?.message || err}`, "error");
+        const msg = err?.message || String(err);
+        if (els.modelStateBadge) els.modelStateBadge.textContent = "Modello: Errore";
+        setStatus("Errore caricamento modello", msg, "error");
+        appendLog(`Errore inizializzazione HandLandmarker: ${msg}`, "error");
         throw err;
       } finally {
         isInitializingModel = false;
       }
     }
 
-    /**
-     * Disegna una singola mano come silhouette unificata con contorno blu notte (#0b1d51)
-     * lungo il solo perimetro esterno e riempimento interno uniforme blu chiaro semitrasparente
-     * (rgba(56, 189, 248, 0.35)), evitando sovrapposizioni interne tra falangi e palmo.
-     */
-    function drawUnifiedHandSilhouette(targetCtx, landmarks, canvasW, canvasH) {
-      if (!silhouetteCtx || !landmarks || landmarks.length < 21) return;
+    async function syncAndApplyOptions() {
+      const opts = getCurrentOptions();
+      if (els.numHandsVal) els.numHandsVal.textContent = String(opts.numHands);
+      if (els.detConfVal) els.detConfVal.textContent = opts.minHandDetectionConfidence.toFixed(2);
+      if (els.presConfVal) els.presConfVal.textContent = opts.minHandPresenceConfidence.toFixed(2);
+      if (els.trackConfVal) els.trackConfVal.textContent = opts.minTrackingConfidence.toFixed(2);
 
-      // In profilo 60 FPS riduciamo la risoluzione del layer silhouette per alleggerire le operazioni di compositing
-      const renderScale = perfProfile === "turbo60" ? 0.65 : 1;
-      const layerW = Math.max(1, Math.round(canvasW * renderScale));
-      const layerH = Math.max(1, Math.round(canvasH * renderScale));
-
-      if (silhouetteLayer.width !== layerW || silhouetteLayer.height !== layerH) {
-        silhouetteLayer.width = layerW;
-        silhouetteLayer.height = layerH;
+      if (handLandmarker) {
+        try {
+          await handLandmarker.setOptions(opts);
+        } catch (err) {
+          appendLog(`Impossibile aggiornare opzioni: ${err?.message || err}`, "warn");
+        }
       }
-
-      const pts = landmarks.map((lm) => ({
-        x: lm.x * layerW,
-        y: lm.y * layerH,
-      }));
-
-      // Scala proporzionale alla dimensione del palmo per rendere la sagoma adattiva alla distanza
-      const palmWidth = Math.hypot(pts[5].x - pts[17].x, pts[5].y - pts[17].y);
-      const palmHeight = Math.hypot(pts[0].x - pts[9].x, pts[0].y - pts[9].y);
-      const handScale = Math.max(14 * renderScale, (palmWidth + palmHeight) * 0.5);
-
-      const outlineThickness = Math.max(3, handScale * 0.055);
-      const palmCornerRadius = Math.max(6, handScale * 0.16);
-
-      // Definizione anatomica delle 5 dita (indice, medio, anulare, mignolo, pollice)
-      const fingers = [
-        { indices: [1, 2, 3, 4], radii: [0.135, 0.12, 0.105, 0.09] },        // Pollice
-        { indices: [5, 6, 7, 8], radii: [0.135, 0.12, 0.105, 0.088] },       // Indice
-        { indices: [9, 10, 11, 12], radii: [0.14, 0.125, 0.11, 0.092] },      // Medio
-        { indices: [13, 14, 15, 16], radii: [0.132, 0.118, 0.102, 0.088] },   // Anulare
-        { indices: [17, 18, 19, 20], radii: [0.118, 0.104, 0.09, 0.078] },    // Mignolo
-      ];
-
-      // Poligono del palmo (polso + basi delle 5 dita + raccordi interdigitali)
-      const palmPolygon = [
-        pts[0],
-        pts[1],
-        pts[2],
-        pts[5],
-        pts[9],
-        pts[13],
-        pts[17],
-      ];
-
-      // Helper interno per tracciare la sagoma piena su silhouetteCtx con un eventuale margine extra (padding)
-      const paintSolidHandShape = (color, extraRadius) => {
-        silhouetteCtx.save();
-        silhouetteCtx.fillStyle = color;
-        silhouetteCtx.strokeStyle = color;
-        silhouetteCtx.lineJoin = "round";
-        silhouetteCtx.lineCap = "round";
-
-        // 1. Palmo pieno con bordi arrotondati
-        silhouetteCtx.beginPath();
-        silhouetteCtx.moveTo(palmPolygon[0].x, palmPolygon[0].y);
-        for (let i = 1; i < palmPolygon.length; i++) {
-          silhouetteCtx.lineTo(palmPolygon[i].x, palmPolygon[i].y);
-        }
-        silhouetteCtx.closePath();
-        silhouetteCtx.fill();
-        silhouetteCtx.lineWidth = (palmCornerRadius + extraRadius) * 2;
-        silhouetteCtx.stroke();
-
-        // 2. Capsule rastremate lungo ciascuna falange per formare dita continue e arrotondate
-        for (const finger of fingers) {
-          for (let s = 0; s < finger.indices.length - 1; s++) {
-            const pA = pts[finger.indices[s]];
-            const pB = pts[finger.indices[s + 1]];
-            const rA = handScale * finger.radii[s] + extraRadius;
-            const rB = handScale * finger.radii[s + 1] + extraRadius;
-
-            const dx = pB.x - pA.x;
-            const dy = pB.y - pA.y;
-            const dist = Math.hypot(dx, dy);
-
-            if (dist < 0.001) {
-              silhouetteCtx.beginPath();
-              silhouetteCtx.arc(pA.x, pA.y, Math.max(rA, rB), 0, Math.PI * 2);
-              silhouetteCtx.fill();
-              continue;
-            }
-
-            const nx = -dy / dist;
-            const ny = dx / dist;
-
-            silhouetteCtx.beginPath();
-            silhouetteCtx.moveTo(pA.x + nx * rA, pA.y + ny * rA);
-            silhouetteCtx.lineTo(pB.x + nx * rB, pB.y + ny * rB);
-            silhouetteCtx.lineTo(pB.x - nx * rB, pB.y - ny * rB);
-            silhouetteCtx.lineTo(pA.x - nx * rA, pA.y - ny * rA);
-            silhouetteCtx.closePath();
-            silhouetteCtx.fill();
-
-            // Giunture arrotondate alle estremità del segmento
-            silhouetteCtx.beginPath();
-            silhouetteCtx.arc(pA.x, pA.y, rA, 0, Math.PI * 2);
-            silhouetteCtx.arc(pB.x, pB.y, rB, 0, Math.PI * 2);
-            silhouetteCtx.fill();
-          }
-        }
-
-        silhouetteCtx.restore();
-      };
-
-      silhouetteCtx.clearRect(0, 0, layerW, layerH);
-
-      // Passata 1: maschera esterna espansa di `outlineThickness` con colore blu notte opaco
-      paintSolidHandShape(HAND_OUTLINE_COLOR, outlineThickness);
-
-      // Passata 2: ritaglia (destination-out) l'area interna così rimane SOLO l'anello del contorno perimetrale blu notte
-      silhouetteCtx.globalCompositeOperation = "destination-out";
-      paintSolidHandShape("#000000", 0);
-
-      // Passata 3: disegna sotto (destination-over) il riempimento interno uniforme blu chiaro semitrasparente
-      silhouetteCtx.globalCompositeOperation = "destination-over";
-      paintSolidHandShape(HAND_FILL_COLOR, 0);
-
-      // Ripristina compositing standard e trasferisce il layer composito sul canvas principale scalato a piena misura
-      silhouetteCtx.globalCompositeOperation = "source-over";
-      targetCtx.drawImage(silhouetteLayer, 0, 0, layerW, layerH, 0, 0, canvasW, canvasH);
     }
 
-    /**
-     * Aggiorna il pill della risoluzione nel viewport e nella telemetria.
-     */
-    function updateResolutionReadout(width, height) {
-      const hasDims = width > 0 && height > 0;
-      const text = hasDims ? `${width} × ${height}` : "— × —";
-      els.resolutionPill.textContent = text;
-      els.diagResolution.textContent = text;
+    async function resetSlidersToDefault() {
+      if (els.numHandsInput) els.numHandsInput.value = String(DEFAULT_OPTIONS.numHands);
+      if (els.detConfInput) els.detConfInput.value = String(DEFAULT_OPTIONS.minHandDetectionConfidence);
+      if (els.presConfInput) els.presConfInput.value = String(DEFAULT_OPTIONS.minHandPresenceConfidence);
+      if (els.trackConfInput) els.trackConfInput.value = String(DEFAULT_OPTIONS.minTrackingConfidence);
+      await syncAndApplyOptions();
     }
 
-    /**
-     * Aggiorna la scheda riepilogativa delle mani rilevate (con throttling in modalità live).
-     */
-    function renderHandsDetails(result, force = false) {
+    function updateResolutionReadout(w, h) {
+      const text = w && h ? `${w} × ${h}` : "— × —";
+      if (els.resolutionPill) els.resolutionPill.textContent = text;
+      if (els.diagResolution) els.diagResolution.textContent = text;
+    }
+
+    function renderHandsDetails(result) {
       const now = performance.now();
-      if (!force && perfProfile === "turbo60" && now - lastDetailsRenderTime < 120) {
-        return;
-      }
+      if (now - lastDetailsRenderTime < 120) return;
       lastDetailsRenderTime = now;
 
-      const landmarksList = result?.landmarks ?? [];
-      const handednessList = result?.handedness ?? [];
-      const count = landmarksList.length;
+      const landmarks = result?.landmarks || [];
+      const handednesses = result?.handednesses || [];
+      const count = landmarks.length;
 
-      els.diagHandsCount.textContent = String(count);
-      els.handsCountBadge.textContent = count === 1 ? "1 mano" : `${count} mani`;
+      if (els.diagHandsCount) els.diagHandsCount.textContent = String(count);
+      if (els.handsCountBadge) els.handsCountBadge.textContent = `${count} ${count === 1 ? "mano" : "mani"}`;
 
+      if (!els.handsDetailList) return;
       if (count === 0) {
         els.handsDetailList.innerHTML = `
           <div class="rounded-xl border border-dashed border-slate-800 bg-slate-950/50 p-4 text-xs text-slate-400 col-span-full text-center">
-            Nessuna mano rilevata al momento. Avvia la fotocamera o usa una foto / sagoma demo.
-          </div>
-        `;
+            Nessuna mano rilevata al momento.
+          </div>`;
         return;
       }
 
-      els.handsDetailList.innerHTML = landmarksList
-        .map((lms, idx) => {
-          const topHand = handednessList[idx]?.[0];
-          const rawLabel = topHand?.categoryName || "Sconosciuta";
-          const labelIt =
-            rawLabel === "Left" ? "Sinistra" : rawLabel === "Right" ? "Destra" : rawLabel;
-          const scorePct = Math.round(((topHand?.score ?? 0) * 1000)) / 10;
-
+      els.handsDetailList.innerHTML = landmarks
+        .map((_, idx) => {
+          const info = handednesses[idx]?.[0];
+          const label = info?.categoryName || `Mano #${idx + 1}`;
+          const score = info?.score ? `${(info.score * 100).toFixed(1)}%` : "N/D";
           return `
-            <div class="rounded-xl border border-slate-800 bg-slate-950/75 p-3 flex items-center justify-between gap-3">
+            <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3 flex items-center justify-between">
               <div>
-                <div class="text-xs font-semibold text-white">Mano #${idx + 1} · ${labelIt}</div>
-                <div class="text-[11px] font-mono text-slate-400 mt-0.5">Landmark: ${lms.length} punti</div>
+                <div class="text-xs font-semibold text-white">${label}</div>
+                <div class="text-[11px] text-slate-400">21 landmark attivi</div>
               </div>
-              <span class="text-xs font-mono px-2.5 py-1 rounded-lg bg-blue-500/15 text-blue-300 border border-blue-500/30 font-semibold">
-                ${scorePct}%
-              </span>
-            </div>
-          `;
+              <span class="text-xs font-mono px-2 py-0.5 rounded-md bg-blue-500/15 text-blue-300 border border-blue-500/30">${score}</span>
+            </div>`;
         })
         .join("");
     }
 
-    /**
-     * Aggiorna il contatore FPS e il tempo medio di inferenza.
-     */
     function updatePerfMetrics(inferenceMs) {
-      if (typeof inferenceMs === "number" && Number.isFinite(inferenceMs)) {
-        inferenceTimeSum += inferenceMs;
-        inferenceSamples += 1;
-      }
-
       frameCountForFps += 1;
-      const now = performance.now();
-      const elapsed = now - lastFpsTimestamp;
+      inferenceTimeSum += inferenceMs;
+      inferenceSamples += 1;
 
-      if (elapsed >= 500) {
-        currentFps = Math.round((frameCountForFps * 1000) / elapsed);
+      const now = performance.now();
+      if (now - lastFpsTimestamp >= 500) {
+        currentFps = Math.round((frameCountForFps * 1000) / (now - lastFpsTimestamp));
         lastAvgInferenceMs = inferenceSamples > 0 ? inferenceTimeSum / inferenceSamples : 0;
         frameCountForFps = 0;
-        lastFpsTimestamp = now;
         inferenceTimeSum = 0;
         inferenceSamples = 0;
-      }
+        lastFpsTimestamp = now;
 
-      els.diagPerf.textContent = `${currentFps} FPS · ${lastAvgInferenceMs.toFixed(1)} ms`;
+        if (els.diagPerf) {
+          els.diagPerf.textContent = `${currentFps} FPS · ${lastAvgInferenceMs.toFixed(1)} ms`;
+        }
+      }
     }
 
-    // Stato del rettangolo interattivo trascinabile con pinch (pollice 4 + indice 8)
-    const pinchRect = {
-      x: 0.36, // coordinata normalizzata [0..1] dell'angolo superiore sinistro
-      y: 0.32,
-      w: 0.28,
-      h: 0.24,
-      isGrabbed: false,
-      grabbedByHandIndex: -1,
-      offsetX: 0,
-      offsetY: 0,
-      lastTwoHandPinchDist: null,
-      isHoveredByIndex: false,
-      isRedClicked: false,
-      ignoredFirstRed: false,
-      prevIndexInside: false,
-      prevIndexY: null,
-      lastClickToggleAt: 0,
-    };
-
-    const PINCH_THRESHOLD = 0.065;
-    const MIN_RECT_W = 0.10;
-    const MAX_RECT_W = 0.85;
-    const MIN_RECT_H = 0.09;
-    const MAX_RECT_H = 0.80;
-
-    /**
-     * Rileva il passaggio dell'indice (landmark 8) sopra il rettangolo (hover viola)
-     * e un eventuale "click" con l'indice sul rettangolo per alternare lo stato rosso.
-     */
-    function updateIndexClickRectangle(landmarksList) {
+    function updatePinchRectangle(landmarksList) {
       if (!landmarksList || landmarksList.length === 0) {
-        pinchRect.isHoveredByIndex = false;
-        pinchRect.prevIndexInside = false;
+        pinchRect.isGrabbed = false;
+        pinchRect.isHovering = false;
+        pinchRect.prevTwoHandDist = null;
         pinchRect.prevIndexY = null;
         return;
       }
 
-      const now = performance.now();
-      let anyInside = false;
-
-      for (let i = 0; i < landmarksList.length; i++) {
-        const hand = landmarksList[i];
-        const thumb = hand?.[4];
-        const indexTip = hand?.[8];
-        if (!indexTip) continue;
-
-        const ix = indexTip.x;
-        const iy = indexTip.y;
-
-        const isPinchActive =
-          thumb && Math.hypot(thumb.x - ix, thumb.y - iy) <= PINCH_THRESHOLD * 1.15;
-
-        const insideNow =
-          ix >= pinchRect.x &&
-          ix <= pinchRect.x + pinchRect.w &&
-          iy >= pinchRect.y &&
-          iy <= pinchRect.y + pinchRect.h;
-
-        if (insideNow) {
-          anyInside = true;
-        }
-
-        const downwardTap =
-          pinchRect.prevIndexY !== null && iy - pinchRect.prevIndexY > 0.022;
-
-        if (
-          !isPinchActive &&
-          !pinchRect.isGrabbed &&
-          insideNow &&
-          (!pinchRect.prevIndexInside || downwardTap) &&
-          now - pinchRect.lastClickToggleAt > 350
-        ) {
-          pinchRect.lastClickToggleAt = now;
-          if (!pinchRect.ignoredFirstRed) {
-            pinchRect.ignoredFirstRed = true;
-            appendLog("Primo click rosso sul rettangolo ignorato.");
-            break;
-          }
-          pinchRect.isRedClicked = !pinchRect.isRedClicked;
-          appendLog(
-            `Click con l'indice sul rettangolo: stato rosso ${pinchRect.isRedClicked ? "ATTIVO" : "DISATTIVATO"}.`
-          );
-          break;
-        }
-
-        pinchRect.prevIndexY = iy;
-      }
-
-      pinchRect.isHoveredByIndex = anyInside;
-      pinchRect.prevIndexInside = anyInside;
-    }
-
-    function updatePinchRectangle(landmarksList) {
-      updateIndexClickRectangle(landmarksList);
-
-      if (!landmarksList || landmarksList.length === 0) {
-        pinchRect.isGrabbed = false;
-        pinchRect.grabbedByHandIndex = -1;
-        pinchRect.lastTwoHandPinchDist = null;
-        return;
-      }
-
-      // Raccoglie i punti di pinch attivi (pollice 4 + indice 8) per ciascuna mano
       const activePinches = [];
-      for (let i = 0; i < landmarksList.length; i++) {
-        const hand = landmarksList[i];
+      let hovering = false;
+
+      for (const hand of landmarksList) {
         const thumb = hand?.[4];
         const indexTip = hand?.[8];
         if (!thumb || !indexTip) continue;
 
         const dist = Math.hypot(thumb.x - indexTip.x, thumb.y - indexTip.y);
-        if (dist <= PINCH_THRESHOLD * 1.45) {
-          activePinches.push({
-            handIndex: i,
-            px: (thumb.x + indexTip.x) * 0.5,
-            py: (thumb.y + indexTip.y) * 0.5,
-            dist,
-          });
+        const midX = (thumb.x + indexTip.x) * 0.5;
+        const midY = (thumb.y + indexTip.y) * 0.5;
+
+        const insideIndex =
+          indexTip.x >= pinchRect.x &&
+          indexTip.x <= pinchRect.x + pinchRect.w &&
+          indexTip.y >= pinchRect.y &&
+          indexTip.y <= pinchRect.y + pinchRect.h;
+
+        if (insideIndex) {
+          hovering = true;
+          const downwardTap =
+            pinchRect.prevIndexY !== null && indexTip.y - pinchRect.prevIndexY > 0.025;
+          if (!pinchRect.isHovering || downwardTap) {
+            const now = performance.now();
+            if (now - pinchRect.lastClickAt > 350) {
+              pinchRect.lastClickAt = now;
+              if (!pinchRect.ignoredFirstRed) {
+                pinchRect.ignoredFirstRed = true;
+                appendLog("Primo rosso rettangolo ignorato (inizializzazione).");
+              } else {
+                pinchRect.isClicked = !pinchRect.isClicked;
+              }
+            }
+          }
+        }
+        pinchRect.prevIndexY = indexTip.y;
+
+        if (dist <= PINCH_THRESHOLD) {
+          activePinches.push({ x: midX, y: midY });
         }
       }
 
-      // Zoom/dezoom a due mani: se i due pizzichi si allontanano -> zoom, se si avvicinano -> dezoom
+      pinchRect.isHovering = hovering;
+
+      // Zoom/dezoom solo a due mani: allontanare i due pizzichi ingrandisce, avvicinarli rimpicciolisce
       if (activePinches.length >= 2) {
         const p1 = activePinches[0];
         const p2 = activePinches[1];
-        const betweenPinchesDist = Math.hypot(p2.px - p1.px, p2.py - p1.py);
+        const twoHandDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
 
-        if (pinchRect.lastTwoHandPinchDist && pinchRect.lastTwoHandPinchDist > 0.004) {
-          const deltaDist = betweenPinchesDist - pinchRect.lastTwoHandPinchDist;
-          const zoomFactor = 1 + deltaDist * 2.8;
-          const clampedZoom = Math.max(0.84, Math.min(1.18, zoomFactor));
-
+        if (pinchRect.prevTwoHandDist !== null && pinchRect.prevTwoHandDist > 0.005) {
+          const ratio = twoHandDist / pinchRect.prevTwoHandDist;
           const centerX = pinchRect.x + pinchRect.w * 0.5;
           const centerY = pinchRect.y + pinchRect.h * 0.5;
-
-          const nextW = Math.max(MIN_RECT_W, Math.min(MAX_RECT_W, pinchRect.w * clampedZoom));
-          const nextH = Math.max(MIN_RECT_H, Math.min(MAX_RECT_H, pinchRect.h * clampedZoom));
-
-          pinchRect.w = nextW;
-          pinchRect.h = nextH;
-          pinchRect.x = Math.max(0.02, Math.min(0.98 - nextW, centerX - nextW * 0.5));
-          pinchRect.y = Math.max(0.02, Math.min(0.98 - nextH, centerY - nextH * 0.5));
+          pinchRect.w = Math.min(0.85, Math.max(0.1, pinchRect.w * ratio));
+          pinchRect.h = Math.min(0.85, Math.max(0.1, pinchRect.h * ratio));
+          pinchRect.x = Math.min(1 - pinchRect.w, Math.max(0, centerX - pinchRect.w * 0.5));
+          pinchRect.y = Math.min(1 - pinchRect.h, Math.max(0, centerY - pinchRect.h * 0.5));
         }
-        pinchRect.lastTwoHandPinchDist = betweenPinchesDist;
-      } else {
-        pinchRect.lastTwoHandPinchDist = null;
-      }
-
-      // Se una mano sta già afferrando il rettangolo, aggiorna la posizione tramite trascinamento pinch
-      if (pinchRect.isGrabbed && landmarksList[pinchRect.grabbedByHandIndex]) {
-        const hand = landmarksList[pinchRect.grabbedByHandIndex];
-        const thumb = hand[4];
-        const indexTip = hand[8];
-        if (thumb && indexTip) {
-          const pinchDist = Math.hypot(thumb.x - indexTip.x, thumb.y - indexTip.y);
-          if (pinchDist <= PINCH_THRESHOLD * 2.8) {
-            const px = (thumb.x + indexTip.x) * 0.5;
-            const py = (thumb.y + indexTip.y) * 0.5;
-
-            pinchRect.x = Math.max(0.02, Math.min(0.98 - pinchRect.w, px - pinchRect.w * 0.5));
-            pinchRect.y = Math.max(0.02, Math.min(0.98 - pinchRect.h, py - pinchRect.h * 0.5));
-            return;
-          }
-        }
+        pinchRect.prevTwoHandDist = twoHandDist;
         pinchRect.isGrabbed = false;
-        pinchRect.grabbedByHandIndex = -1;
+        return;
       }
 
-      // Cerca una mano che stia pizzicando dentro o vicino al rettangolo per trascinarlo
-      for (const pinch of activePinches) {
-        if (pinch.dist > PINCH_THRESHOLD) continue;
-        const pad = 0.04;
-        const insideRect =
-          pinch.px >= pinchRect.x - pad &&
-          pinch.px <= pinchRect.x + pinchRect.w + pad &&
-          pinch.py >= pinchRect.y - pad &&
-          pinch.py <= pinchRect.y + pinchRect.h + pad;
+      pinchRect.prevTwoHandDist = null;
 
-        if (insideRect) {
+      // Spostamento con singolo pinch dentro o vicino al rettangolo
+      if (activePinches.length === 1) {
+        const p = activePinches[0];
+        const inside =
+          p.x >= pinchRect.x - 0.04 &&
+          p.x <= pinchRect.x + pinchRect.w + 0.04 &&
+          p.y >= pinchRect.y - 0.04 &&
+          p.y <= pinchRect.y + pinchRect.h + 0.04;
+
+        if (!pinchRect.isGrabbed && inside) {
           pinchRect.isGrabbed = true;
-          pinchRect.grabbedByHandIndex = pinch.handIndex;
-          pinchRect.offsetX = pinch.px - pinchRect.x;
-          pinchRect.offsetY = pinch.py - pinchRect.y;
-          break;
+          pinchRect.grabOffsetX = p.x - pinchRect.x;
+          pinchRect.grabOffsetY = p.y - pinchRect.y;
         }
+        if (pinchRect.isGrabbed) {
+          pinchRect.x = Math.min(1 - pinchRect.w, Math.max(0, p.x - pinchRect.grabOffsetX));
+          pinchRect.y = Math.min(1 - pinchRect.h, Math.max(0, p.y - pinchRect.grabOffsetY));
+        }
+      } else {
+        pinchRect.isGrabbed = false;
       }
     }
 
-    function drawPinchRectangle(targetCtx, canvasW, canvasH) {
-      if (!targetCtx) return;
-      const rx = pinchRect.x * canvasW;
-      const ry = pinchRect.y * canvasH;
-      const rw = pinchRect.w * canvasW;
-      const rh = pinchRect.h * canvasH;
-      const radius = Math.min(16, rw * 0.12, rh * 0.12);
+    function drawPinchRectangle(targetCtx, w, h) {
+      const rx = pinchRect.x * w;
+      const ry = pinchRect.y * h;
+      const rw = pinchRect.w * w;
+      const rh = pinchRect.h * h;
 
       targetCtx.save();
       targetCtx.beginPath();
-      targetCtx.roundRect(rx, ry, rw, rh, radius);
+      targetCtx.roundRect(rx, ry, rw, rh, 12);
 
-      if (pinchRect.isGrabbed) {
-        targetCtx.fillStyle = "rgba(250, 204, 21, 0.28)";
-        targetCtx.lineWidth = 4;
-        targetCtx.strokeStyle = "#facc15";
-      } else if (pinchRect.isRedClicked) {
-        targetCtx.fillStyle = "rgba(239, 68, 68, 0.34)";
-        targetCtx.lineWidth = pinchRect.isHoveredByIndex ? 4 : 3;
-        targetCtx.strokeStyle = pinchRect.isHoveredByIndex ? "#f87171" : "#ef4444";
-      } else if (pinchRect.isHoveredByIndex) {
-        targetCtx.fillStyle = "rgba(168, 85, 247, 0.34)";
-        targetCtx.lineWidth = 3.5;
+      if (pinchRect.isClicked) {
+        targetCtx.fillStyle = "rgba(239, 68, 68, 0.28)";
+        targetCtx.strokeStyle = "#ef4444";
+      } else if (pinchRect.isGrabbed) {
+        targetCtx.fillStyle = "rgba(16, 185, 129, 0.26)";
+        targetCtx.strokeStyle = "#10b981";
+      } else if (pinchRect.isHovering) {
+        targetCtx.fillStyle = "rgba(168, 85, 247, 0.26)";
         targetCtx.strokeStyle = "#c084fc";
       } else {
-        targetCtx.fillStyle = "rgba(59, 130, 246, 0.20)";
-        targetCtx.lineWidth = 2.5;
-        targetCtx.strokeStyle = "#60a5fa";
+        targetCtx.fillStyle = "rgba(56, 189, 248, 0.16)";
+        targetCtx.strokeStyle = "#38bdf8";
       }
+
+      targetCtx.lineWidth = 2.5;
       targetCtx.fill();
       targetCtx.stroke();
-
-      targetCtx.fillStyle = pinchRect.isRedClicked
-        ? "#fecaca"
-        : pinchRect.isHoveredByIndex && !pinchRect.isGrabbed
-        ? "#f3e8ff"
-        : "#f8fafc";
-      targetCtx.font = "600 13px Inter, system-ui, sans-serif";
-      targetCtx.textAlign = "center";
-      targetCtx.textBaseline = "middle";
-      const labelText = pinchRect.lastTwoHandPinchDist !== null
-        ? "Zoom / Dezoom a 2 mani"
-        : pinchRect.isGrabbed
-        ? "Trascina con pinch"
-        : pinchRect.isRedClicked
-        ? "Cliccato con indice (Rosso)"
-        : pinchRect.isHoveredByIndex
-        ? "Indice sopra (Viola)"
-        : "Pizzica o tocca con indice";
-      targetCtx.fillText(labelText, rx + rw * 0.5, ry + rh * 0.5);
       targetCtx.restore();
     }
 
-    /**
-     * Disegna connessioni e landmark sul canvas in base allo stile selezionato.
-     */
+    function drawUnifiedHandSilhouette(targetCtx, landmarks, w, h) {
+      if (!landmarks || landmarks.length < 21) return;
+
+      if (silhouetteLayer.width !== w || silhouetteLayer.height !== h) {
+        silhouetteLayer.width = w;
+        silhouetteLayer.height = h;
+      }
+      silhouetteCtx.clearRect(0, 0, w, h);
+
+      const fingerChains = [
+        [0, 1, 2, 3, 4],
+        [0, 5, 6, 7, 8],
+        [0, 9, 10, 11, 12],
+        [0, 13, 14, 15, 16],
+        [0, 17, 18, 19, 20],
+      ];
+      const palmPolygon = [0, 1, 5, 9, 13, 17];
+      const strokeThickness = Math.max(16, Math.min(w, h) * 0.042);
+
+      silhouetteCtx.save();
+      silhouetteCtx.lineCap = "round";
+      silhouetteCtx.lineJoin = "round";
+
+      // Contorno blu notte esterno
+      silhouetteCtx.strokeStyle = HAND_OUTLINE_COLOR;
+      silhouetteCtx.fillStyle = HAND_OUTLINE_COLOR;
+      silhouetteCtx.lineWidth = strokeThickness + 6;
+
+      silhouetteCtx.beginPath();
+      palmPolygon.forEach((idx, i) => {
+        const pt = landmarks[idx];
+        if (i === 0) silhouetteCtx.moveTo(pt.x * w, pt.y * h);
+        else silhouetteCtx.lineTo(pt.x * w, pt.y * h);
+      });
+      silhouetteCtx.closePath();
+      silhouetteCtx.fill();
+      silhouetteCtx.stroke();
+
+      for (const chain of fingerChains) {
+        silhouetteCtx.beginPath();
+        chain.forEach((idx, i) => {
+          const pt = landmarks[idx];
+          if (i === 0) silhouetteCtx.moveTo(pt.x * w, pt.y * h);
+          else silhouetteCtx.lineTo(pt.x * w, pt.y * h);
+        });
+        silhouetteCtx.stroke();
+      }
+
+      // Riempimento interno uniforme blu chiaro
+      silhouetteCtx.globalCompositeOperation = "source-over";
+      silhouetteCtx.strokeStyle = "#38bdf8";
+      silhouetteCtx.fillStyle = "#38bdf8";
+      silhouetteCtx.lineWidth = strokeThickness;
+
+      silhouetteCtx.beginPath();
+      palmPolygon.forEach((idx, i) => {
+        const pt = landmarks[idx];
+        if (i === 0) silhouetteCtx.moveTo(pt.x * w, pt.y * h);
+        else silhouetteCtx.lineTo(pt.x * w, pt.y * h);
+      });
+      silhouetteCtx.closePath();
+      silhouetteCtx.fill();
+      silhouetteCtx.stroke();
+
+      for (const chain of fingerChains) {
+        silhouetteCtx.beginPath();
+        chain.forEach((idx, i) => {
+          const pt = landmarks[idx];
+          if (i === 0) silhouetteCtx.moveTo(pt.x * w, pt.y * h);
+          else silhouetteCtx.lineTo(pt.x * w, pt.y * h);
+        });
+        silhouetteCtx.stroke();
+      }
+      silhouetteCtx.restore();
+
+      targetCtx.save();
+      targetCtx.globalAlpha = 0.55;
+      targetCtx.drawImage(silhouetteLayer, 0, 0);
+      targetCtx.restore();
+    }
+
     function drawHandLandmarks(result) {
-      if (!ctx) return;
+      const w = els.canvas.width || 640;
+      const h = els.canvas.height || 480;
+      ctx.clearRect(0, 0, w, h);
 
-      const canvasW = els.canvas.width;
-      const canvasH = els.canvas.height;
-      ctx.clearRect(0, 0, canvasW, canvasH);
+      const landmarksList = result?.landmarks || [];
 
-      const handsLandmarks = result?.landmarks ?? [];
-      updatePinchRectangle(handsLandmarks);
-      drawPinchRectangle(ctx, canvasW, canvasH);
-      updateVirtualKeyboardByIndex(handsLandmarks, canvasW, canvasH);
-      drawVirtualKeyboard(ctx, canvasW, canvasH);
+      updatePinchRectangle(landmarksList);
+      updateVirtualKeyboardByIndex(landmarksList, w, h);
 
-      if (handsLandmarks.length === 0) return;
+      drawPinchRectangle(ctx, w, h);
+      drawVirtualKeyboard(ctx, w, h);
 
       if (!drawingUtils) {
         drawingUtils = new DrawingUtils(ctx);
       }
 
-      const activePinchCenters = [];
-
-      for (const landmarks of handsLandmarks) {
+      for (const landmarks of landmarksList) {
         if (drawStyle === "silhouette" || drawStyle === "hybrid") {
-          drawUnifiedHandSilhouette(ctx, landmarks, canvasW, canvasH);
+          drawUnifiedHandSilhouette(ctx, landmarks, w, h);
         }
-
-        if (drawStyle === "hybrid" || drawStyle === "skeleton") {
+        if (drawStyle === "skeleton" || drawStyle === "hybrid") {
           drawingUtils.drawConnectors(landmarks, HandLandmarker.HAND_CONNECTIONS, {
             color: "#38bdf8",
-            lineWidth: perfProfile === "turbo60" ? 2.5 : 3.5,
+            lineWidth: 2.5,
           });
           drawingUtils.drawLandmarks(landmarks, {
-            color: "#f8fafc",
-            lineWidth: perfProfile === "turbo60" ? 1.5 : 2,
+            color: "#0b1d51",
+            fillColor: "#e0f2fe",
+            lineWidth: 1.5,
+            radius: 3.5,
           });
         }
-
-        // Evidenzia il pinch (pollice 4 + indice 8) di ciascuna mano
-        const thumb = landmarks[4];
-        const indexTip = landmarks[8];
-        if (thumb && indexTip) {
-          const dist = Math.hypot(thumb.x - indexTip.x, thumb.y - indexTip.y);
-          const isPinching = dist <= PINCH_THRESHOLD * 1.45;
-          if (isPinching) {
-            activePinchCenters.push({
-              x: ((thumb.x + indexTip.x) * 0.5) * canvasW,
-              y: ((thumb.y + indexTip.y) * 0.5) * canvasH,
-            });
-          }
-          ctx.save();
-          ctx.beginPath();
-          ctx.moveTo(thumb.x * canvasW, thumb.y * canvasH);
-          ctx.lineTo(indexTip.x * canvasW, indexTip.y * canvasH);
-          ctx.lineWidth = isPinching ? 3.5 : 1.5;
-          ctx.setLineDash(isPinching ? [] : [5, 5]);
-          ctx.strokeStyle = isPinching ? "#facc15" : "rgba(148, 163, 184, 0.65)";
-          ctx.stroke();
-          ctx.restore();
-        }
-      }
-
-      // Collega visivamente i due punti di pinch quando entrambe le mani stanno pizzicando
-      if (activePinchCenters.length >= 2) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(activePinchCenters[0].x, activePinchCenters[0].y);
-        ctx.lineTo(activePinchCenters[1].x, activePinchCenters[1].y);
-        ctx.lineWidth = 3;
-        ctx.setLineDash([7, 5]);
-        ctx.strokeStyle = "#facc15";
-        ctx.stroke();
-        ctx.restore();
       }
     }
 
-    /**
-     * Loop di inferenza su flusso video in tempo reale.
-     */
     function renderVideoFrame() {
       if (!isRunning) return;
 
-      try {
-        if (els.video.readyState >= 2 && handLandmarker && currentRunningMode === "VIDEO") {
-          const vw = els.video.videoWidth;
-          const vh = els.video.videoHeight;
+      if (els.video.readyState >= 2 && els.video.currentTime !== lastVideoTime) {
+        lastVideoTime = els.video.currentTime;
+        const vw = els.video.videoWidth || 640;
+        const vh = els.video.videoHeight || 480;
 
-          if (vw > 0 && vh > 0) {
-            if (els.canvas.width !== vw || els.canvas.height !== vh) {
-              els.canvas.width = vw;
-              els.canvas.height = vh;
-              updateResolutionReadout(vw, vh);
-            }
+        if (els.canvas.width !== vw || els.canvas.height !== vh) {
+          els.canvas.width = vw;
+          els.canvas.height = vh;
+          updateResolutionReadout(vw, vh);
+        }
 
-            if (els.video.currentTime !== lastVideoTime) {
-              lastVideoTime = els.video.currentTime;
-              const t0 = performance.now();
-              const result = handLandmarker.detectForVideo(els.video, performance.now());
-              const elapsedMs = performance.now() - t0;
+        if (handLandmarker && currentRunningMode === "VIDEO") {
+          const t0 = performance.now();
+          const result = handLandmarker.detectForVideo(els.video, t0);
+          const dt = performance.now() - t0;
 
-              drawHandLandmarks(result);
-              renderHandsDetails(result, false);
-              updatePerfMetrics(elapsedMs);
+          updatePerfMetrics(dt);
+          drawHandLandmarks(result);
+          renderHandsDetails(result);
 
-              const count = result?.landmarks?.length ?? 0;
-              els.diagFrameStatus.textContent = count > 0 ? `Rilevate ${count} mani` : "In ascolto (0 mani)";
-            } else {
-              updatePerfMetrics(null);
-            }
+          if (els.diagFrameStatus) {
+            els.diagFrameStatus.textContent =
+              result?.landmarks?.length > 0 ? "Mano rilevata" : "In scansione";
           }
         }
-      } catch (err) {
-        appendLog(`Errore durante il frame video: ${err?.message || err}`, "error");
       }
 
       rafId = requestAnimationFrame(renderVideoFrame);
     }
 
-    /**
-     * Avvia la fotocamera (posteriore di default sul telefono o anteriore) e il rilevamento live.
-     */
     async function startCamera() {
       if (isRunning) return;
 
-      const { hasMediaDevices } = checkSecureContextAndCapabilities();
-      if (!hasMediaDevices) return;
-
-      clearStaticMode();
-
       try {
+        clearStaticMode();
         els.startBtn.disabled = true;
-        const model = await ensureHandLandmarkerLoaded("VIDEO");
-        if (!model) {
-          els.startBtn.disabled = false;
-          return;
-        }
+        setStatus("Avvio fotocamera...", "Richiesta permessi fotocamera e caricamento modello...", "loading");
 
-        setStatus(
-          "Richiesta accesso alla fotocamera...",
-          "Conferma i permessi della fotocamera nel browser se richiesto.",
-          "info",
-          true
-        );
-        appendLog(`Richiesta getUserMedia (facingMode: ${cameraFacingMode}, profilo: ${perfProfile})...`);
+        await ensureHandLandmarkerLoaded("VIDEO");
 
-        const isTurbo = perfProfile === "turbo60";
-        const constraints = {
+        const widthIdeal = perfProfile === "turbo60" ? 640 : 1280;
+        const heightIdeal = perfProfile === "turbo60" ? 480 : 720;
+
+        mediaStream = await navigator.mediaDevices.getUserMedia({
           audio: false,
           video: {
             facingMode: { ideal: cameraFacingMode },
-            width: { ideal: isTurbo ? 640 : 1280 },
-            height: { ideal: isTurbo ? 480 : 720 },
-            frameRate: { ideal: isTurbo ? 60 : 30, min: 15 },
+            width: { ideal: widthIdeal },
+            height: { ideal: heightIdeal },
+            frameRate: { ideal: 60, max: 60 },
           },
-        };
-
-        mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
-        els.video.srcObject = mediaStream;
-        els.video.classList.remove("hidden");
-        els.stagePlaceholder.classList.add("hidden");
-
-        await new Promise((resolve) => {
-          if (els.video.readyState >= 1) {
-            resolve();
-          } else {
-            els.video.addEventListener("loadedmetadata", resolve, { once: true });
-          }
         });
 
+        els.video.srcObject = mediaStream;
         await els.video.play();
 
-        const vw = els.video.videoWidth || 640;
-        const vh = els.video.videoHeight || 480;
-        els.canvas.width = vw;
-        els.canvas.height = vh;
-        updateResolutionReadout(vw, vh);
+        els.video.classList.remove("hidden");
+        els.stagePlaceholder.classList.add("hidden");
+        els.canvas.classList.remove("pointer-events-none");
 
         isRunning = true;
         lastVideoTime = -1;
-        lastFpsTimestamp = performance.now();
-        frameCountForFps = 0;
-        inferenceTimeSum = 0;
-        inferenceSamples = 0;
-
         els.stopBtn.disabled = false;
         els.snapBtn.disabled = false;
-        els.liveIndicator.className = "w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse";
-        els.diagFrameStatus.textContent = "Streaming attivo";
-
-        setStatus(
-          "Fotocamera attiva",
-          "Rilevamento mani in tempo reale attivo. Pizzica il rettangolo con pollice e indice per trascinarlo.",
-          "success"
-        );
-        appendLog(`Fotocamera avviata a ${vw}×${vh}.`, "success");
-
-        rafId = requestAnimationFrame(renderVideoFrame);
-      } catch (err) {
-        els.startBtn.disabled = false;
-        els.stopBtn.disabled = true;
-        els.snapBtn.disabled = true;
-        isRunning = false;
-
-        const errName = err?.name || "CameraError";
-        const errMsg = err?.message || "Impossibile accedere alla fotocamera.";
-        appendLog(`Errore getUserMedia [${errName}]: ${errMsg}`, "error");
-
-        let friendlyMsg = errMsg;
-        if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
-          friendlyMsg =
-            "Permesso fotocamera negato o bloccato. Controlla i permessi del sito nella barra degli indirizzi e ricarica se necessario.";
-        } else if (errName === "NotFoundError" || errName === "DevicesNotFoundError") {
-          friendlyMsg = "Nessuna fotocamera rilevata su questo dispositivo.";
-        } else if (errName === "NotReadableError" || errName === "TrackStartError") {
-          friendlyMsg = "La fotocamera è già in uso da un'altra applicazione o scheda del browser.";
-        } else if (errName === "OverconstrainedError") {
-          friendlyMsg = "I vincoli di risoluzione o fotocamera richiesti non sono supportati dal sensore.";
+        if (els.liveIndicator) {
+          els.liveIndicator.className = "w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse";
         }
 
-        setStatus("Impossibile avviare la fotocamera", friendlyMsg, "error");
+        setStatus("Fotocamera attiva", "Rilevamento mani in tempo reale avviato.", "success");
+        appendLog(`Fotocamera avviata (${cameraFacingMode}, profilo ${perfProfile}).`);
+        renderVideoFrame();
+      } catch (err) {
+        isRunning = false;
+        els.startBtn.disabled = false;
+        els.stopBtn.disabled = true;
+        const msg = err?.message || String(err);
+        setStatus("Errore avvio fotocamera", msg, "error");
+        appendLog(`Errore startCamera: ${msg}`, "error");
       }
     }
 
-    /**
-     * Ferma lo stream video e il loop di rilevamento.
-     */
     function stopCamera() {
       isRunning = false;
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         rafId = null;
       }
-
       if (mediaStream) {
-        for (const track of mediaStream.getTracks()) {
-          track.stop();
-        }
+        mediaStream.getTracks().forEach((track) => track.stop());
         mediaStream = null;
       }
-
-      els.video.srcObject = null;
-      els.stopBtn.disabled = true;
-      els.snapBtn.disabled = true;
-      els.startBtn.disabled = false;
-      els.liveIndicator.className = "w-2.5 h-2.5 rounded-full bg-slate-600";
-      els.diagFrameStatus.textContent = "Inattivo";
-
-      if (!activeStaticMode) {
-        if (ctx) {
-          ctx.clearRect(0, 0, els.canvas.width, els.canvas.height);
-        }
-        updateResolutionReadout(0, 0);
-        els.stagePlaceholder.classList.remove("hidden");
-        els.placeholderTitle.textContent = "Fotocamera fermata";
-        els.placeholderDesc.textContent =
-          "Premi 'Avvia fotocamera', carica un'immagine oppure usa 'Sagoma demo'.";
-        renderHandsDetails({ landmarks: [], handedness: [] }, true);
-        setStatus("Fotocamera fermata", "Streaming interrotto. Puoi riavviare in qualsiasi momento.", "info");
+      if (els.video) {
+        els.video.pause();
+        els.video.srcObject = null;
       }
 
+      els.startBtn.disabled = false;
+      els.stopBtn.disabled = true;
+      if (!activeStaticMode) {
+        els.snapBtn.disabled = true;
+        els.stagePlaceholder.classList.remove("hidden");
+      }
+      if (els.liveIndicator) {
+        els.liveIndicator.className = "w-2.5 h-2.5 rounded-full bg-slate-600";
+      }
+      if (els.diagFrameStatus) {
+        els.diagFrameStatus.textContent = "Inattivo";
+      }
+      setStatus("Fotocamera fermata", "Flusso video interrotto.", "info");
       appendLog("Fotocamera fermata.");
     }
 
-    /**
-     * Esegue il rilevamento su un'immagine statica caricata dall'utente.
-     */
     async function runStaticImageDetection() {
-      if (!els.staticImage.src || !els.staticImage.complete) return;
+      if (!els.staticImage || !els.staticImage.complete) return;
+      const w = els.staticImage.naturalWidth || 800;
+      const h = els.staticImage.naturalHeight || 600;
+      els.canvas.width = w;
+      els.canvas.height = h;
+      els.canvas.classList.remove("pointer-events-none");
+      updateResolutionReadout(w, h);
 
       try {
-        const model = await ensureHandLandmarkerLoaded("IMAGE");
-        if (!model) return;
-
-        const w = els.staticImage.naturalWidth || 800;
-        const h = els.staticImage.naturalHeight || 600;
-        els.canvas.width = w;
-        els.canvas.height = h;
-        updateResolutionReadout(w, h);
-
-        const t0 = performance.now();
-        const result = model.detect(els.staticImage);
-        const elapsedMs = performance.now() - t0;
-
-        lastStaticLandmarks = result?.landmarks ?? null;
-        drawHandLandmarks(result);
-        renderHandsDetails(result, true);
-        updatePerfMetrics(elapsedMs);
-
-        const count = result?.landmarks?.length ?? 0;
-        els.diagFrameStatus.textContent = `Immagine: ${count} mani`;
+        await ensureHandLandmarkerLoaded("IMAGE");
+        const result = handLandmarker.detect(els.staticImage);
+        lastStaticLandmarks = result?.landmarks || [];
+        drawHandLandmarks({ landmarks: lastStaticLandmarks });
+        renderHandsDetails(result);
         setStatus(
-          "Analisi immagine completata",
-          count > 0
-            ? `Rilevate ${count} mani nell'immagine caricata.`
-            : "Nessuna mano rilevata nell'immagine caricata.",
+          "Immagine analizzata",
+          `Rilevate ${lastStaticLandmarks.length} mani sull'immagine caricata.`,
           "success"
         );
-        appendLog(`Analisi immagine statica (${w}×${h}): ${count} mani rilevate in ${elapsedMs.toFixed(1)} ms.`);
       } catch (err) {
-        appendLog(`Errore analisi immagine: ${err?.message || err}`, "error");
-        setStatus("Errore analisi immagine", err?.message || "Impossibile analizzare l'immagine.", "error");
+        appendLog(`Errore rilevamento su immagine statica: ${err?.message || err}`, "error");
+      }
+    }
+
+    function showDemoHand() {
+      if (isRunning) stopCamera();
+      clearStaticMode();
+      activeStaticMode = "demo";
+
+      const w = 960;
+      const h = 540;
+      els.canvas.width = w;
+      els.canvas.height = h;
+      els.canvas.classList.remove("pointer-events-none");
+      els.stagePlaceholder.classList.add("hidden");
+      els.snapBtn.disabled = false;
+      updateResolutionReadout(w, h);
+
+      // Landmark sintetici di una mano aperta ben proporzionata per testare silhouette, pinch e tastiera
+      const demoLandmarks = [
+        [
+          { x: 0.25, y: 0.56, z: 0 },
+          { x: 0.21, y: 0.50, z: 0 },
+          { x: 0.17, y: 0.43, z: 0 },
+          { x: 0.14, y: 0.37, z: 0 },
+          { x: 0.12, y: 0.31, z: 0 },
+          { x: 0.21, y: 0.36, z: 0 },
+          { x: 0.20, y: 0.27, z: 0 },
+          { x: 0.19, y: 0.20, z: 0 },
+          { x: 0.19, y: 0.14, z: 0 },
+          { x: 0.25, y: 0.35, z: 0 },
+          { x: 0.25, y: 0.24, z: 0 },
+          { x: 0.25, y: 0.16, z: 0 },
+          { x: 0.25, y: 0.10, z: 0 },
+          { x: 0.29, y: 0.37, z: 0 },
+          { x: 0.30, y: 0.27, z: 0 },
+          { x: 0.31, y: 0.19, z: 0 },
+          { x: 0.31, y: 0.13, z: 0 },
+          { x: 0.33, y: 0.41, z: 0 },
+          { x: 0.35, y: 0.33, z: 0 },
+          { x: 0.37, y: 0.27, z: 0 },
+          { x: 0.38, y: 0.21, z: 0 },
+        ],
+      ];
+
+      lastStaticLandmarks = demoLandmarks;
+      drawHandLandmarks({ landmarks: demoLandmarks });
+      renderHandsDetails({
+        landmarks: demoLandmarks,
+        handednesses: [[{ categoryName: "Demo (Sinistra)", score: 0.99 }]],
+      });
+      setStatus("Sagoma demo attiva", "Puoi cliccare i 29 tasti della tastiera o avviare la fotocamera.", "info");
+    }
+
+    function setDrawStyle(style) {
+      drawStyle = style;
+      const labels = {
+        silhouette: "Silhouette Blu",
+        hybrid: "Silhouette + Punti",
+        skeleton: "Solo Scheletro",
+      };
+      if (els.drawStyleBadge) {
+        els.drawStyleBadge.textContent = labels[style] || style;
+      }
+
+      els.styleToggleBtns?.forEach((btn) => {
+        const active = btn.dataset.style === style;
+        btn.className = active
+          ? "style-toggle-btn px-3 py-1.5 rounded-xl border border-sky-500/50 bg-sky-500/20 text-sky-200 font-semibold transition cursor-pointer"
+          : "style-toggle-btn px-3 py-1.5 rounded-xl border border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700/80 font-medium transition cursor-pointer";
+      });
+
+      if (activeStaticMode && lastStaticLandmarks) {
+        drawHandLandmarks({ landmarks: lastStaticLandmarks });
+      }
+    }
+
+    function togglePerfProfile() {
+      perfProfile = perfProfile === "quality" ? "turbo60" : "quality";
+      if (els.perfProfileLabel) {
+        els.perfProfileLabel.textContent =
+          perfProfile === "quality" ? "Profilo: Qualità" : "Profilo: 60 FPS";
+      }
+      appendLog(`Profilo prestazioni: ${perfProfile}.`);
+      if (isRunning) {
+        stopCamera();
+        startCamera();
       }
     }
 
     /**
-     * Gestisce il caricamento di un file immagine locale.
+     * Gestisce il caricamento di un file immagine locale specchiandola direttamente all'arrivo.
      */
     function handleImageUpload(event) {
       const file = event?.target?.files?.[0];
@@ -1850,15 +1563,33 @@
 
       const reader = new FileReader();
       reader.onload = () => {
-        activeStaticMode = "image";
-        els.video.classList.add("hidden");
-        els.stagePlaceholder.classList.add("hidden");
-        els.staticImage.classList.remove("hidden");
-        els.snapBtn.disabled = false;
-        els.staticImage.onload = () => {
-          runStaticImageDetection();
+        const tempImg = new Image();
+        tempImg.onload = () => {
+          const w = tempImg.naturalWidth || 800;
+          const h = tempImg.naturalHeight || 600;
+          const mirrorCanvas = document.createElement("canvas");
+          mirrorCanvas.width = w;
+          mirrorCanvas.height = h;
+          const mctx = mirrorCanvas.getContext("2d");
+
+          if (mctx) {
+            mctx.translate(w, 0);
+            mctx.scale(-1, 1);
+            mctx.drawImage(tempImg, 0, 0, w, h);
+          }
+
+          activeStaticMode = "image";
+          els.video.classList.add("hidden");
+          els.stagePlaceholder.classList.add("hidden");
+          els.staticImage.classList.remove("hidden");
+          els.snapBtn.disabled = false;
+          els.staticImage.onload = () => {
+            runStaticImageDetection();
+          };
+          els.staticImage.src = mirrorCanvas.toDataURL("image/png");
+          appendLog("Immagine caricata e specchiata direttamente all'arrivo.");
         };
-        els.staticImage.src = String(reader.result || "");
+        tempImg.src = String(reader.result || "");
       };
       reader.readAsDataURL(file);
     }
@@ -1874,125 +1605,18 @@
     }
 
     /**
-     * Mostra una sagoma demo di mano per testare subito la silhouette blu senza webcam.
-     */
-    function showDemoHand() {
-      if (isRunning) {
-        stopCamera();
-      }
-
-      activeStaticMode = "demo";
-      els.video.classList.add("hidden");
-      els.staticImage.classList.add("hidden");
-      els.stagePlaceholder.classList.add("hidden");
-      els.snapBtn.disabled = false;
-
-      const w = 960;
-      const h = 540;
-      els.canvas.width = w;
-      els.canvas.height = h;
-      updateResolutionReadout(w, h);
-
-      // 21 landmark normalizzati [0..1] di una mano aperta ben visibile
-      const demoHand = [
-        { x: 0.52, y: 0.80 }, // 0: polso
-        { x: 0.44, y: 0.72 }, // 1: pollice CMC
-        { x: 0.38, y: 0.62 }, // 2: pollice MCP
-        { x: 0.34, y: 0.53 }, // 3: pollice IP
-        { x: 0.31, y: 0.45 }, // 4: pollice TIP
-        { x: 0.46, y: 0.54 }, // 5: indice MCP
-        { x: 0.44, y: 0.41 }, // 6: indice PIP
-        { x: 0.43, y: 0.31 }, // 7: indice DIP
-        { x: 0.42, y: 0.22 }, // 8: indice TIP
-        { x: 0.51, y: 0.53 }, // 9: medio MCP
-        { x: 0.51, y: 0.38 }, // 10: medio PIP
-        { x: 0.51, y: 0.27 }, // 11: medio DIP
-        { x: 0.51, y: 0.18 }, // 12: medio TIP
-        { x: 0.56, y: 0.55 }, // 13: anulare MCP
-        { x: 0.57, y: 0.41 }, // 14: anulare PIP
-        { x: 0.58, y: 0.31 }, // 15: anulare DIP
-        { x: 0.59, y: 0.22 }, // 16: anulare TIP
-        { x: 0.61, y: 0.59 }, // 17: mignolo MCP
-        { x: 0.64, y: 0.48 }, // 18: mignolo PIP
-        { x: 0.66, y: 0.39 }, // 19: mignolo DIP
-        { x: 0.68, y: 0.31 }, // 20: mignolo TIP
-      ];
-
-      lastStaticLandmarks = [demoHand];
-      const mockResult = {
-        landmarks: [demoHand],
-        handedness: [[{ categoryName: "Right", score: 0.98 }]],
-      };
-
-      drawHandLandmarks(mockResult);
-      renderHandsDetails(mockResult, true);
-      els.diagFrameStatus.textContent = "Sagoma demo attiva";
-      setStatus(
-        "Sagoma demo attiva",
-        "Visualizzazione di esempio della silhouette blu e del rettangolo trascinabile con pinch.",
-        "info"
-      );
-      appendLog("Sagoma demo attivata.");
-    }
-
-    /**
-     * Imposta lo stile di disegno ("silhouette" | "hybrid" | "skeleton").
-     */
-    function setDrawStyle(nextStyle) {
-      drawStyle = nextStyle;
-
-      const badgeLabels = {
-        silhouette: "Silhouette Blu",
-        hybrid: "Silhouette + Punti",
-        skeleton: "Solo Scheletro",
-      };
-      if (els.drawStyleBadge) {
-        els.drawStyleBadge.textContent = badgeLabels[nextStyle] || "Silhouette Blu";
-      }
-
-      els.styleToggleBtns?.forEach((btn) => {
-        const active = btn.dataset.style === nextStyle;
-        btn.className = active
-          ? "style-toggle-btn px-3 py-1.5 rounded-xl border border-sky-500/50 bg-sky-500/20 text-sky-200 font-semibold transition cursor-pointer"
-          : "style-toggle-btn px-3 py-1.5 rounded-xl border border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700/80 font-medium transition cursor-pointer";
-      });
-
-      if (activeStaticMode === "image" && els.staticImage.src) {
-        runStaticImageDetection();
-      } else if (activeStaticMode === "demo" && lastStaticLandmarks) {
-        drawHandLandmarks({ landmarks: lastStaticLandmarks });
-      }
-    }
-
-    /**
-     * Alterna tra profilo Qualità e profilo 60 FPS Turbo.
-     */
-    function togglePerfProfile() {
-      perfProfile = perfProfile === "quality" ? "turbo60" : "quality";
-      if (els.perfProfileLabel) {
-        els.perfProfileLabel.textContent =
-          perfProfile === "turbo60" ? "Profilo: 60 FPS Turbo" : "Profilo: Qualità";
-      }
-      appendLog(`Profilo prestazioni impostato su: ${perfProfile}.`);
-
-      if (isRunning) {
-        stopCamera();
-        startCamera();
-      }
-    }
-
-    /**
-     * Alterna il mirroring orizzontale su video e canvas.
+     * Alterna il mirroring orizzontale solo su video/immagine lasciando fermo il canvas.
      */
     function toggleMirror() {
       isMirrored = !isMirrored;
       const transformVal = isMirrored ? "scaleX(-1)" : "scaleX(1)";
       els.video.style.transform = transformVal;
-      els.canvas.style.transform = transformVal;
+      els.staticImage.style.transform = transformVal;
+      els.canvas.style.transform = "scaleX(1)";
       if (els.mirrorBtn) {
         els.mirrorBtn.textContent = `Specchia: ${isMirrored ? "ON" : "OFF"}`;
       }
-      appendLog(`Mirroring orizzontale: ${isMirrored ? "ON" : "OFF"}.`);
+      appendLog(`Mirroring solo immagine/video: ${isMirrored ? "ON" : "OFF"} (canvas fermo).`);
     }
 
     /**
@@ -2053,18 +1677,19 @@
           sctx.drawImage(els.video, 0, 0, w, h);
         }
       } else if (activeStaticMode === "image" && els.staticImage.complete && els.staticImage.src) {
-        sctx.drawImage(els.staticImage, 0, 0, w, h);
+        if (isMirrored) {
+          sctx.save();
+          sctx.translate(w, 0);
+          sctx.scale(-1, 1);
+          sctx.drawImage(els.staticImage, 0, 0, w, h);
+          sctx.restore();
+        } else {
+          sctx.drawImage(els.staticImage, 0, 0, w, h);
+        }
       }
 
-      if (isMirrored) {
-        sctx.save();
-        sctx.translate(w, 0);
-        sctx.scale(-1, 1);
-        sctx.drawImage(els.canvas, 0, 0, w, h);
-        sctx.restore();
-      } else {
-        sctx.drawImage(els.canvas, 0, 0, w, h);
-      }
+      // Il canvas resta sempre fermo (non specchiato)
+      sctx.drawImage(els.canvas, 0, 0, w, h);
 
       const link = document.createElement("a");
       link.download = `hand-landmarker-${Date.now()}.png`;
